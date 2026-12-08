@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ag!ncom · Gestão e Aprovações</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<link href="https://fonts.googleapis.com/css2?family=Maven+Pro:wght@400;700;900&family=Montserrat:wght@400;500;700&display=swap" rel="stylesheet" />
+<style>
+  body { font-family: 'Montserrat', sans-serif; background: #FFF6D6; color: #281C14; }
+  h1, h2, h3, .titulo { font-family: 'Maven Pro', sans-serif; }
+  .btn { background: #FF6600; color: #281C14; font-weight: 700; border-radius: 999px; padding: 6px 16px; }
+  .btn:hover { filter: brightness(0.95); }
+  .btn-sec { background: #79C3A9; color: #281C14; font-weight: 700; border-radius: 999px; padding: 6px 16px; }
+  .campo { width: 100%; border: 1px solid #d9c79a; border-radius: 8px; padding: 8px 10px; background: #fff; }
+  .card { background: #fff; border-radius: 10px; padding: 12px; margin-bottom: 10px; border-left: 4px solid #FF6600; }
+</style>
+</head>
+<body>
+<div id="app" class="min-h-screen"></div>
+<div id="toast" class="fixed bottom-4 left-1/2 -translate-x-1/2 bg-[#281C14] text-[#FAEBB5] px-4 py-2 rounded-full text-sm hidden"></div>
+
+<script>
+// Chave publicável: pode ficar no navegador. A segurança vem das regras do banco.
+const SUPABASE_URL = 'https://lhjewdqomedysymcgvcs.supabase.co';
+const SUPABASE_KEY = 'sb_publishable_-QB-urm2vHJiHfeQzugYpw_olr25SNr';
+const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+
+const STATUS = [
+  ['backlog', 'Backlog'],
+  ['em_producao', 'Em produção'],
+  ['aguardando_aprovacao', 'Aguardando aprovação'],
+  ['ajustes', 'Ajustes'],
+  ['aprovado', 'Aprovado'],
+  ['publicado', 'Publicado'],
+];
+const FORMATOS = ['feed', 'carrossel', 'reels', 'stories'];
+
+const S = {
+  tela: 'login',        // login | trocar | app
+  token: null,
+  usuario: null,        // { nome, tipo, cliente_id }
+  view: 'kanban',       // kanban | calendario | clientes
+  demandas: [],
+  posts: [],
+  clientes: [],
+};
+
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const ehEquipe = () => S.usuario && S.usuario.tipo === 'equipe';
+const nomeCliente = (id) => (S.clientes.find((c) => c.id === id) || {}).nome || '';
+const dataBR = (iso) => (iso ? new Date(iso + 'T12:00:00').toLocaleDateString('pt-BR') : '');
+
+function toast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.remove('hidden');
+  clearTimeout(toast._h);
+  toast._h = setTimeout(() => t.classList.add('hidden'), 3800);
+}
+
+// Chamada às funções do banco. Erros viram mensagens legíveis.
+async function rpc(fn, args = {}) {
+  const { data, error } = await sb.rpc(fn, args);
+  if (error) {
+    if (/Sessão expirada/.test(error.message)) {
+      sair(true);
+      throw new Error('Sessão expirada. Entre novamente.');
+    }
+    throw new Error(error.message.replace(/^.*?:\s*/, ''));
+  }
+  return data;
+}
+
+function guardarSessao(r) {
+  S.token = r.token;
+  S.usuario = { nome: r.nome, tipo: r.tipo, cliente_id: r.cliente_id };
+  sessionStorage.setItem('agincom', JSON.stringify({ token: S.token, usuario: S.usuario }));
+}
+
+async function carregar() {
+  S.demandas = await rpc('listar_demandas', { p_token: S.token });
+  S.posts = await rpc('listar_posts', { p_token: S.token });
+  S.clientes = ehEquipe() ? await rpc('listar_clientes', { p_token: S.token }) : [];
+}
+
+async function iniciar() {
+  try {
+    await carregar();
+    S.tela = 'app';
+  } catch (e) {
+    if (/Troque a senha/.test(e.message)) {
+      S.tela = 'trocar';
+    } else {
+      toast(e.message);
+      S.tela = 'login';
+    }
+  }
+  render();
+}
+
+async function sair(silencioso) {
+  if (S.token && !silencioso) { try { await rpc('logout', { p_token: S.token }); } catch (_) {} }
+  S.token = null; S.usuario = null; S.tela = 'login';
+  sessionStorage.removeItem('agincom');
+  if (!silencioso) render();
+  else render();
+}
+
+// ---------- TELAS DE ACESSO ----------
+
+function telaLogin() {
+  return `
+  <div class="min-h-screen flex items-center justify-center p-4">
+    <form onsubmit="fazerLogin(event)" class="bg-white rounded-2xl shadow p-8 w-full max-w-sm border-t-8 border-[#FF6600]">
+      <h1 class="text-4xl font-black mb-1">ag!ncom</h1>
+      <p class="text-sm mb-6">Gestão e aprovações</p>
+      <label class="text-sm font-bold">Usuário</label>
+      <input name="usuario" required autocomplete="username" class="campo mb-3" />
+      <label class="text-sm font-bold">Senha</label>
+      <input name="senha" type="password" required autocomplete="current-password" class="campo mb-5" />
+      <button class="btn w-full">Entrar</button>
+    </form>
+  </div>`;
+}
+
+async function fazerLogin(e) {
+  e.preventDefault();
+  const f = e.target;
+  try {
+    const r = await rpc('login', { p_usuario: f.usuario.value, p_senha: f.senha.value });
+    guardarSessao(r);
+    if (r.precisa_trocar_senha) { S.tela = 'trocar'; render(); return; }
+    await iniciar();
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+function telaTrocarSenha() {
+  return `
+  <div class="min-h-screen flex items-center justify-center p-4">
+    <form onsubmit="trocarSenha(event)" class="bg-white rounded-2xl shadow p-8 w-full max-w-sm border-t-8 border-[#FF6600]">
+      <h2 class="text-2xl font-black mb-1">Crie sua senha</h2>
+      <p class="text-sm mb-5">Olá, ${esc(S.usuario.nome)}. Este é seu primeiro acesso. Defina uma senha pessoal (mínimo de 8 caracteres).</p>
+      <label class="text-sm font-bold">Nova senha</label>
+      <input name="nova" type="password" required minlength="8" class="campo mb-3" autocomplete="new-password" />
+      <label class="text-sm font-bold">Confirme a senha</label>
+      <input name="confirma" type="password" required minlength="8" class="campo mb-5" autocomplete="new-password" />
+      <button class="btn w-full">Salvar e entrar</button>
+    </form>
+  </div>`;
+}
+
+async function trocarSenha(e) {
+  e.preventDefault();
+  const f = e.target;
+  if (f.nova.value !== f.confirma.value) { toast('As senhas não são iguais.'); return; }
+  try {
+    await rpc('trocar_senha', { p_token: S.token, p_nova: f.nova.value });
+    await iniciar();
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+// ---------- APP ----------
+
+function render() {
+  const app = document.getElementById('app');
+  if (S.tela === 'login') { app.innerHTML = telaLogin(); return; }
+  if (S.tela === 'trocar') { app.innerHTML = telaTrocarSenha(); return; }
+  app.innerHTML = `
+    <header class="bg-[#281C14] text-[#FAEBB5] px-5 py-3 flex flex-wrap items-center gap-4">
+      <span class="titulo text-2xl font-black">ag<span class="text-[#FF6600]">!</span>ncom</span>
+      <nav class="flex gap-2 flex-wrap">
+        ${navBtn('kanban', 'Demandas')}
+        ${navBtn('calendario', 'Calendário')}
+        ${ehEquipe() ? navBtn('clientes', 'Clientes') : ''}
+      </nav>
+      <div class="ml-auto text-sm flex items-center gap-3">
+        <span>${esc(S.usuario.nome)}</span>
+        <button class="btn-sec" onclick="sair(false)">Sair</button>
+      </div>
+    </header>
+    <main class="p-5">${S.view === 'kanban' ? vKanban() : S.view === 'calendario' ? vCalendario() : vClientes()}</main>`;
+}
+
+function navBtn(view, label) {
+  const ativo = S.view === view;
+  return `<button onclick="trocarView('${view}')" class="px-3 py-1 rounded-full text-sm font-bold ${ativo ? 'bg-[#FF6600] text-[#281C14]' : 'text-[#FAEBB5] hover:underline'}">${label}</button>`;
+}
+
+function trocarView(v) { S.view = v; render(); }
+
+// ---- Kanban ----
+
+function vKanban() {
+  const formNova = ehEquipe() ? `
+    <details class="mb-5 bg-white p-4 rounded-xl">
+      <summary class="font-bold cursor-pointer">+ Nova demanda</summary>
+      <form onsubmit="novaDemanda(event)" class="grid gap-2 mt-3 md:grid-cols-2">
+        <select name="cliente" required class="campo">
+          ${S.clientes.map((c) => `<option value="${c.id}">${esc(c.nome)}</option>`).join('')}
+        </select>
+        <input name="titulo" required placeholder="Título" class="campo" />
+        <textarea name="descricao" placeholder="Descrição" class="campo md:col-span-2"></textarea>
+        <input name="prazo" type="date" class="campo" />
+        <input name="etiquetas" placeholder="Etiquetas, separadas por vírgula" class="campo" />
+        <button class="btn md:col-span-2">Criar demanda</button>
+      </form>
+    </details>` : '';
+
+  const colunas = STATUS.map(([chave, rotulo]) => {
+    const itens = S.demandas.filter((d) => d.status === chave);
+    return `
+      <div class="min-w-[270px] w-[270px] bg-[#FAEBB5] rounded-xl p-3 border-t-4 border-[#F0A92E]">
+        <h3 class="font-bold mb-2">${rotulo} <span class="text-sm opacity-70">(${itens.length})</span></h3>
+        ${itens.map(cardDemanda).join('') || '<p class="text-sm opacity-60">Nenhuma demanda</p>'}
+      </div>`;
+  }).join('');
+
+  return `${formNova}<div class="flex gap-3 overflow-x-auto pb-4">${colunas}</div>`;
+}
+
+function cardDemanda(d) {
+  const etiquetas = (d.etiquetas || []).map((t) => `<span class="text-xs bg-[#F0A92E] rounded-full px-2 py-0.5">${esc(t)}</span>`).join(' ');
+  const prazo = d.prazo ? `Prazo: ${dataBR(d.prazo)}` : '';
+  const cliente = ehEquipe() ? `<p class="text-xs font-bold text-[#C45E0F]">${esc(nomeCliente(d.cliente_id))}</p>` : '';
+  let acoes = '';
+  if (ehEquipe()) {
+    acoes = `<select onchange="mudarStatus('${d.id}', this.value)" class="campo text-sm mt-2">
+      ${STATUS.map(([k, l]) => `<option value="${k}" ${k === d.status ? 'selected' : ''}>${l}</option>`).join('')}
+    </select>`;
+  } else if (d.status === 'aguardando_aprovacao') {
+    acoes = `
+      <textarea id="c-${d.id}" placeholder="Comentário (obrigatório para pedir ajuste)" class="campo text-sm mt-2"></textarea>
+      <div class="flex gap-2 mt-2">
+        <button class="btn text-sm" onclick="decidir('${d.id}', 'aprovado')">Aprovar</button>
+        <button class="btn-sec text-sm" onclick="decidir('${d.id}', 'ajuste')">Pedir ajuste</button>
+      </div>`;
+  }
+  return `
+    <div class="card">
+      <p class="font-bold">${esc(d.titulo)}</p>
+      ${cliente}
+      ${d.descricao ? `<p class="text-sm mt-1">${esc(d.descricao)}</p>` : ''}
+      <div class="flex flex-wrap gap-1 my-2">${etiquetas}</div>
+      ${prazo ? `<p class="text-xs opacity-75">${prazo}</p>` : ''}
+      ${acoes}
+    </div>`;
+}
+
+async function novaDemanda(e) {
+  e.preventDefault();
+  const f = e.target;
+  const etiquetas = f.etiquetas.value.split(',').map((s) => s.trim()).filter(Boolean);
+  try {
+    await rpc('criar_demanda', {
+      p_token: S.token,
+      p_cliente: f.cliente.value,
+      p_titulo: f.titulo.value,
+      p_descricao: f.descricao.value || null,
+      p_prazo: f.prazo.value || null,
+      p_etiquetas: etiquetas,
+    });
+    toast('Demanda criada.');
+    await iniciar();
+  } catch (err) { toast(err.message); }
+}
+
+async function mudarStatus(id, status) {
+  try {
+    await rpc('mover_demanda', { p_token: S.token, p_demanda: id, p_status: status });
+    toast('Status atualizado.');
+    await iniciar();
+  } catch (err) { toast(err.message); }
+}
+
+async function decidir(id, decisao) {
+  const comentario = (document.getElementById('c-' + id) || {}).value || '';
+  if (decisao === 'ajuste' && !comentario.trim()) { toast('Escreva o que precisa ser ajustado.'); return; }
+  try {
+    await rpc('registrar_aprovacao', { p_token: S.token, p_demanda: id, p_decisao: decisao, p_comentario: comentario || null });
+    toast(decisao === 'aprovado' ? 'Demanda aprovada.' : 'Ajuste solicitado.');
+    await iniciar();
+  } catch (err) { toast(err.message); }
+}
+
+// ---- Calendário ----
+
+function vCalendario() {
+  const ordenados = [...S.posts].sort((a, b) => (a.data_publicacao < b.data_publicacao ? -1 : 1));
+  const lista = ordenados.map((p) => `
+    <div class="card">
+      <p class="font-bold">${dataBR(p.data_publicacao)} · ${esc(p.formato)}</p>
+      ${ehEquipe() ? `<p class="text-xs font-bold text-[#C45E0F]">${esc(nomeCliente(p.cliente_id))}</p>` : ''}
+      ${p.legenda ? `<p class="text-sm mt-1 whitespace-pre-line">${esc(p.legenda)}</p>` : ''}
+    </div>`).join('');
+
+  const form = ehEquipe() ? `
+    <details class="mb-5 bg-white p-4 rounded-xl">
+      <summary class="font-bold cursor-pointer">+ Novo post no calendário</summary>
+      <form onsubmit="novoPost(event)" class="grid gap-2 mt-3 md:grid-cols-2">
+        <select name="cliente" required class="campo">${S.clientes.map((c) => `<option value="${c.id}">${esc(c.nome)}</option>`).join('')}</select>
+        <input name="data" type="date" required class="campo" />
+        <select name="formato" class="campo">${FORMATOS.map((f) => `<option>${f}</option>`).join('')}</select>
+        <textarea name="legenda" placeholder="Legenda" class="campo md:col-span-2"></textarea>
+        <button class="btn md:col-span-2">Agendar</button>
+      </form>
+    </details>` : '';
+
+  return `${form}${lista || '<p>Nenhum post agendado.</p>'}`;
+}
+
+async function novoPost(e) {
+  e.preventDefault();
+  const f = e.target;
+  try {
+    await rpc('criar_post', {
+      p_token: S.token,
+      p_cliente: f.cliente.value,
+      p_data: f.data.value,
+      p_formato: f.formato.value,
+      p_legenda: f.legenda.value || null,
+      p_demanda: null,
+    });
+    toast('Post agendado.');
+    await iniciar();
+  } catch (err) { toast(err.message); }
+}
+
+// ---- Clientes (só equipe) ----
+
+function vClientes() {
+  const lista = S.clientes.map((c) => `
+    <div class="card flex flex-wrap items-center gap-3">
+      <p class="font-bold">${esc(c.nome)}</p>
+      <button class="btn-sec text-sm ml-auto" onclick="redefinirSenha('${c.id}')">Redefinir senha</button>
+    </div>`).join('');
+
+  return `
+    <details class="mb-5 bg-white p-4 rounded-xl" open>
+      <summary class="font-bold cursor-pointer">+ Novo cliente</summary>
+      <form onsubmit="novoCliente(event)" class="grid gap-2 mt-3 md:grid-cols-3">
+        <input name="nome" required placeholder="Nome do cliente" class="campo" />
+        <input name="usuario" required placeholder="Usuário de login (ex.: albuquerque)" class="campo" />
+        <input name="senha" required minlength="6" placeholder="Senha inicial (mín. 6)" class="campo" autocomplete="off" />
+        <button class="btn md:col-span-3">Criar cliente</button>
+      </form>
+    </details>
+    ${lista || '<p>Nenhum cliente cadastrado.</p>'}`;
+}
+
+async function novoCliente(e) {
+  e.preventDefault();
+  const f = e.target;
+  try {
+    await rpc('criar_cliente', {
+      p_token: S.token,
+      p_nome: f.nome.value,
+      p_usuario: f.usuario.value,
+      p_senha_inicial: f.senha.value,
+    });
+    toast('Cliente criado. Entregue a senha inicial pessoalmente.');
+    await iniciar();
+  } catch (err) { toast(err.message); }
+}
+
+async function redefinirSenha(clienteId) {
+  const senha = prompt('Nova senha temporária (mín. 6 caracteres). O cliente será obrigado a trocá-la no próximo login.');
+  if (!senha) return;
+  if (senha.length < 6) { toast('A senha precisa ter pelo menos 6 caracteres.'); return; }
+  try {
+    await rpc('redefinir_senha_cliente', { p_token: S.token, p_cliente: clienteId, p_senha_temporaria: senha });
+    toast('Senha redefinida. Sessões antigas foram encerradas.');
+  } catch (err) { toast(err.message); }
+}
+
+// ---------- INÍCIO ----------
+
+(async function init() {
+  const salvo = JSON.parse(sessionStorage.getItem('agincom') || 'null');
+  if (salvo && salvo.token) {
+    S.token = salvo.token;
+    S.usuario = salvo.usuario;
+    await iniciar();
+  } else {
+    render();
+  }
+})();
+</script>
+</body>
+</html>
